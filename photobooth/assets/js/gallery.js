@@ -546,26 +546,15 @@ function selectFrame(frameName) {
     renderCurrentPhoto();
 }
 
-// ─── Download Functions (Full Resolution) ─────────
-async function downloadWithFrame() {
+// ─── Download Function (Full Resolution) ─────────
+async function downloadPhoto() {
     showToast('⏳ Menyiapkan foto full resolusi...');
 
     try {
+        // Always include current frame setting (none = no frame)
         const canvas = await renderFullRes(state.currentFilter, true);
-        triggerDownload(canvas, `photobooth_${state.photoNames[state.currentIndex]}_framed.png`);
-        showToast('✅ Foto berhasil didownload!');
-    } catch (e) {
-        showToast('❌ Gagal download foto');
-        console.error(e);
-    }
-}
-
-async function downloadWithoutFrame() {
-    showToast('⏳ Menyiapkan foto full resolusi...');
-
-    try {
-        const canvas = await renderFullRes(state.currentFilter, false);
-        triggerDownload(canvas, `photobooth_${state.photoNames[state.currentIndex]}.png`);
+        const suffix = state.currentFrame !== 'none' ? '_framed' : '';
+        triggerDownload(canvas, `photobooth_${state.photoNames[state.currentIndex]}${suffix}.png`);
         showToast('✅ Foto berhasil didownload!');
     } catch (e) {
         showToast('❌ Gagal download foto');
@@ -728,10 +717,16 @@ async function renderStrip() {
     // Calculate strip dimensions
     // Target: all photos same width, stacked vertically
     const targetWidth = Math.max(...images.map(img => img.naturalWidth));
-    const padding = Math.round(targetWidth * 0.04);
+    const padding = Math.round(targetWidth * 0.05);
     const gap = Math.round(targetWidth * 0.02);
-    const logoHeight = logoImg ? Math.round(targetWidth * 0.18) : 0;
-    const logoGap = logoImg ? Math.round(targetWidth * 0.03) : 0;
+
+    // Calculate ACTUAL logo dimensions from aspect ratio
+    let logoW = 0, logoH = 0, logoGap = 0;
+    if (logoImg) {
+        logoW = Math.round(targetWidth * 0.45);
+        logoH = Math.round(logoW * (logoImg.naturalHeight / logoImg.naturalWidth));
+        logoGap = Math.round(targetWidth * 0.05);
+    }
 
     let totalHeight = padding; // top padding
     const photoHeights = [];
@@ -743,7 +738,7 @@ async function renderStrip() {
         totalHeight += h + gap;
     }
     totalHeight -= gap; // remove last gap
-    totalHeight += logoGap + logoHeight + padding; // logo + bottom padding
+    totalHeight += logoGap + logoH + padding * 2; // logo (actual height!) + generous bottom padding
 
     const stripWidth = targetWidth + padding * 2;
     const stripHeight = totalHeight;
@@ -778,12 +773,10 @@ async function renderStrip() {
         y += ph + gap;
     }
 
-    // Draw logo
-    if (logoImg) {
+    // Draw logo centered with proper spacing
+    if (logoImg && logoW > 0 && logoH > 0) {
         y = y - gap + logoGap;
-        const logoW = Math.round(targetWidth * 0.4);
-        const logoH = Math.round(logoW * (logoImg.naturalHeight / logoImg.naturalWidth));
-        const logoX = (stripWidth - logoW) / 2;
+        const logoX = Math.round((stripWidth - logoW) / 2);
         ctx.drawImage(logoImg, logoX, y, logoW, logoH);
     }
 

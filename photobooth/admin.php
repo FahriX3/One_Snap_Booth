@@ -144,7 +144,7 @@ $baseUrl = getBaseUrl();
         <div class="container">
             <div class="admin-header-inner">
                 <div class="admin-header-left">
-                    <div class="admin-header-icon">🎛️</div>
+                    <img src="logo_transparant.png" alt="ONE SnaP booth" style="width:36px;height:36px;object-fit:contain;border-radius:var(--radius-sm);">
                     <h1>Admin Panel</h1>
                 </div>
                 <a href="admin.php?logout=1" class="btn-logout">Logout ↗</a>

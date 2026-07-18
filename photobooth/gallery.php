@@ -173,11 +173,8 @@ function showError($title, $subtitle) {
             <div class="controls-section">
                 <div class="download-actions">
                     <button class="btn-reset-photo" onclick="resetPhoto()" aria-label="Reset">🔄</button>
-                    <button class="btn-download btn-download-framed" onclick="downloadWithFrame()">
-                        ⬇️ + Bingkai
-                    </button>
-                    <button class="btn-download btn-download-original" onclick="downloadWithoutFrame()">
-                        ⬇️ Tanpa Bingkai
+                    <button class="btn-download btn-download-framed" onclick="downloadPhoto()" style="flex:1">
+                        ⬇️ Download Foto
                     </button>
                 </div>
             </div>
