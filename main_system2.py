@@ -1,206 +1,366 @@
-import tkinter as tk
-from PIL import Image, ImageTk
-import cv2
+import sys
 import os
 import uuid
-import winsound
-import serial
-import serial.tools.list_ports
-import threading
 import time
+import queue
 import requests
 import qrcode
 import urllib3
-import queue
-from ultralytics import YOLO
+import multiprocessing as mp
+import threading
+import serial
+import serial.tools.list_ports
+import numpy as np
+
+# --- PyQt6 Imports ---
+from PyQt6.QtWidgets import QApplication, QMainWindow, QVBoxLayout, QWidget, QLabel, QGraphicsView, QGraphicsScene
+from PyQt6.QtMultimedia import QCamera, QMediaCaptureSession, QMediaDevices, QImageCapture, QVideoSink
+from PyQt6.QtMultimediaWidgets import QGraphicsVideoItem
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QThread, pyqtSlot, QSizeF
+from PyQt6.QtGui import QImage, QPixmap, QTransform
 
 # --- KONFIGURASI GLOBAL ---
 BAUD_RATE = 9600
-# Pastikan URL ini sesuai dengan URL Tunnel kamu jika online, atau IP lokal jika offline
 UPLOAD_URL = "https://booth.404zone.web.id/upload.php"
 BASE_URL_QR = "https://booth.404zone.web.id/gallery.php?id="
 
-# Matikan peringatan SSL insecure agar terminal bersih
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-# Kode Remote
 CODE_SNAP_INSTANT = "14830184"
 CODE_SNAP_TIMER   = "14830180"
 CODE_TOGGLE_MIRROR= "14830178"
 
-def auto_detect_serial():
-    """Auto-detect Arduino serial port di Windows."""
-    ports = serial.tools.list_ports.comports()
-    for port in ports:
-        manufacturer = getattr(port, 'manufacturer', '') or ''
-        desc = (str(port.description) + " " + manufacturer).lower()
-        # Deteksi otomatis berdasarkan nama device/chipset
-        if any(keyword in desc for keyword in ['arduino', 'ch340', 'cp210', 'ftdi', 'usb serial']):
-            print(f"✅ Arduino terdeteksi di: {port.device} ({port.description})")
-            return port.device
+# =========================================================================
+# AI WORKER (MULTIPROCESSING)
+# =========================================================================
+def yolo_worker_process(frame_queue, result_queue):
+    import torch
+    from ultralytics import YOLO
+    import numpy as np
+    import queue as q_module
     
-    # Fallback jika tidak terdeteksi
-    print("⚠️ Arduino tidak terdeteksi, mencoba port default COM5")
-    return 'COM5'
-
-class SmartPhotobooth:
-    def __init__(self, window):
-        self.window = window
-        self.window.title("AI Smart Photobooth Pro V3.1")
+    print("[AI Worker] Memulai inisialisasi YOLO...")
+    model = YOLO('yolov8n.pt')
+    
+    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    if device == 'cuda':
+        model.to('cuda')
+        print("[AI Worker] ✅ GPU CUDA Terdeteksi! YOLO berjalan di VGA.")
+    else:
+        print("[AI Worker] ⚠️ GPU tidak terdeteksi, YOLO berjalan di CPU.")
         
-        self.window.attributes("-fullscreen", True)
-        self.window.configure(bg="black")
-        self.window.bind("<Escape>", lambda e: self.window.attributes("-fullscreen", False))
+    try:
+        print("[AI Worker] Melakukan Warmup Model (640x480)...")
+        dummy_frame = np.zeros((480, 640, 3), dtype=np.uint8)
+        model(dummy_frame, verbose=False)
+        print("[AI Worker] Warmup Selesai! AI Siap Tempur.")
+    except Exception as e:
+        print(f"[AI Worker] Warmup error: {e}")
         
-        self.screen_width = self.window.winfo_screenwidth()
-        self.screen_height = self.window.winfo_screenheight()
+    result_queue.put("READY")
 
-        self.canvas = tk.Canvas(window, width=self.screen_width, height=self.screen_height, 
-                                bg="black", highlightthickness=0)
-        self.canvas.pack()
+    while True:
+        try:
+            frame = frame_queue.get(timeout=1.0)
+            if frame is None:
+                break 
+                
+            results = model(frame, classes=0, verbose=False, conf=0.5)
+            person_detected = any(len(r.boxes) > 0 for r in results)
+            
+            while not result_queue.empty():
+                try: result_queue.get_nowait()
+                except q_module.Empty: pass
+                
+            result_queue.put(person_detected)
+            
+        except q_module.Empty:
+            pass 
+        except Exception as e:
+            print(f"[AI Worker] Error saat deteksi: {e}")
 
-        # LAYER UI
-        self.image_item = self.canvas.create_image(0, 0, anchor="nw")
-        self.qr_image_item = None
-        self.txt_status = self.canvas.create_text(50, 50, text="", 
-                                                  fill="white", font=("Arial", 25, "bold"), anchor="nw")
+# =========================================================================
+# ARDUINO THREAD (PyQt6 QThread)
+# =========================================================================
+class ArduinoThread(QThread):
+    sys_on_signal = pyqtSignal()
+    sys_off_signal = pyqtSignal()
+    trigger_signal = pyqtSignal(str)
+    
+    def __init__(self, port, baud_rate):
+        super().__init__()
+        self.port = port
+        self.baud_rate = baud_rate
+        self.arduino = None
+        self.running = True
+
+    def connect_arduino(self):
+        try:
+            self.arduino = serial.Serial(self.port, self.baud_rate, timeout=1)
+            time.sleep(2)
+        except Exception as e:
+            print(f"❌ Gagal konek Arduino di {self.port}: {e}")
+
+    def run(self):
+        self.connect_arduino()
+        while self.running:
+            try:
+                if self.arduino and self.arduino.is_open and self.arduino.in_waiting > 0:
+                    line = self.arduino.readline().decode('utf-8', errors='ignore').strip()
+                    if line == "SYS:ON":
+                        self.sys_on_signal.emit()
+                    elif line == "SYS:OFF":
+                        self.sys_off_signal.emit()
+                    elif line.startswith("TRIG:SHOOT"):
+                        code = line.split("|")[1]
+                        self.trigger_signal.emit(code)
+            except serial.SerialException as e:
+                print(f"[SERIAL] Koneksi terputus: {e}. Reconnect dalam 5 detik...")
+                self.arduino = None
+                time.sleep(5)
+                self.connect_arduino()
+            except Exception:
+                pass
+            time.sleep(0.05)
+
+    def stop(self):
+        self.running = False
+        if self.arduino:
+            self.arduino.close()
+
+# =========================================================================
+# UPLOAD WORKER
+# =========================================================================
+def continuous_upload_worker(upload_queue):
+    headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
+    MAX_RETRIES = 3
+    while True:
+        try:
+            session_id, fpath = upload_queue.get()
+            fname = os.path.basename(fpath)
+            uploaded = False
+            
+            for attempt in range(1, MAX_RETRIES + 1):
+                try:
+                    with open(fpath, 'rb') as f:
+                        payload = {'session_id': session_id}
+                        files_data = {'photo': f}
+                        resp = requests.post(UPLOAD_URL, data=payload, files=files_data, timeout=20, verify=False, headers=headers)
+                        if resp.status_code == 200:
+                            print(f"[UPLOAD OK] {fname}")
+                            uploaded = True
+                            break
+                        else:
+                            print(f"[UPLOAD RETRY] {fname} - HTTP {resp.status_code}")
+                except Exception as e:
+                    print(f"[UPLOAD RETRY] {fname} - {e}")
+                
+                if attempt < MAX_RETRIES:
+                    time.sleep(2 ** attempt)
+                    
+            if not uploaded:
+                print(f"[UPLOAD GAGAL] {fname} setelah {MAX_RETRIES}x percobaan")
+                
+            upload_queue.task_done()
+        except Exception as e:
+            print(f"[ERROR UPLOAD WORKER] {e}")
+            time.sleep(1)
+
+# =========================================================================
+# OVERLAY WINDOW
+# =========================================================================
+class OverlayWindow(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         
-        # Countdown & Standby Text
-        self.txt_main_display = self.canvas.create_text(self.screen_width//2, self.screen_height//2, 
-                                                        text="", fill="white", font=("Arial", 300, "bold"), justify="center")
-                                                        
-        # STATE
+        self.dim_overlay = QWidget(self)
+        self.dim_overlay.setStyleSheet("background-color: rgba(0, 0, 0, 180);") 
+        self.dim_overlay.hide()
+        
+        self.txt_main_display = QLabel("INISIALISASI SISTEM...\nMohon Tunggu", self)
+        self.txt_main_display.setStyleSheet("color: yellow; font-size: 60px; font-weight: bold;")
+        self.txt_main_display.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        
+        self.txt_status = QLabel("", self)
+        self.txt_status.setStyleSheet("color: white; font-size: 35px; font-weight: bold; padding: 20px;")
+        self.txt_status.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        
+        self.qr_label = QLabel(self)
+        self.qr_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.qr_label.hide()
+        
+        self.flash_overlay = QWidget(self)
+        self.flash_overlay.setStyleSheet("background-color: white;")
+        self.flash_overlay.hide()
+
+# =========================================================================
+# MAIN APP
+# =========================================================================
+class NativePhotoboothApp(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("AI Smart Photobooth Pro V4.2 (PyQt6 Mirror Fix)")
+        self.showFullScreen()
+        
+        self.sw = self.screen().size().width()
+        self.sh = self.screen().size().height()
+        
+        self.central_widget = QWidget(self)
+        self.central_widget.setStyleSheet("background-color: black;")
+        self.setCentralWidget(self.central_widget)
+        
+        # --- UI LAYOUT UTAMA (QGraphicsView untuk Hardware Mirroring) ---
+        self.graphics_view = QGraphicsView(self.central_widget)
+        self.graphics_view.setGeometry(0, 0, self.sw, self.sh)
+        self.graphics_view.setStyleSheet("background: black; border: none;")
+        self.graphics_view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.graphics_view.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.graphics_view.hide() # Hide saat booting
+        
+        self.scene = QGraphicsScene()
+        self.scene.setSceneRect(0, 0, self.sw, self.sh)
+        self.graphics_view.setScene(self.scene)
+        
+        self.video_item = QGraphicsVideoItem()
+        self.video_item.setSize(QSizeF(self.sw, self.sh))
+        self.scene.addItem(self.video_item)
+        
+        # --- OVERLAY WINDOW ---
+        self.overlay = OverlayWindow(self)
+        self.overlay.setGeometry(0, 0, self.sw, self.sh)
+        self.overlay.dim_overlay.setGeometry(0, 0, self.sw, self.sh)
+        self.overlay.txt_main_display.setGeometry(0, 0, self.sw, self.sh)
+        self.overlay.txt_status.setGeometry(0, 0, 800, 100)
+        self.overlay.qr_label.setGeometry(self.sw//2 - 225, self.sh//2 - 225, 450, 450)
+        self.overlay.flash_overlay.setGeometry(0, 0, self.sw, self.sh)
+        self.overlay.show()
+
+        # --- STATE VARIABLES ---
+        self.mirror_mode = True
+        self.apply_mirror_transform() 
+        
         self.sys_active = False       
         self.session_id = None
         self.output_folder = "hasil_foto"
         self.session_path = ""
         self.photo_counter = 0
         self.qr_session_active = False 
-        self.mirror_mode = True
         
         self.qr_start_time = 0
         self.person_seen = False
         self.last_seen_time = 0
 
-        self.is_flashing = False
         self.timer_running = False
         self.timer_start = 0
         self.last_trigger_time = 0  
         self.debounce_interval = 1.2 
         
-        # OPTIMASI: Threading YOLO agar GUI tidak Freeze (Penting)
         self.yolo_frame_counter = 0      
         self.yolo_skip_interval = 5      
-        self.last_person_detected = False 
-        self.yolo_is_running = False
+        self.last_person_detected = False
+        
+        # --- MULTIPROCESSING ---
+        self.yolo_frame_queue = mp.Queue(maxsize=1)
+        self.yolo_result_queue = mp.Queue(maxsize=1)
+        self.yolo_process = mp.Process(target=yolo_worker_process, args=(self.yolo_frame_queue, self.yolo_result_queue), daemon=True)
+        self.yolo_process.start()
 
-        # Persiapkan variabel sebelum loading
-        self.cap = None
-        self.model = None
-        self.arduino = None
-        self.serial_port = None
-        
-        # Kamera Threading
-        self.camera_running = False
-        self.current_frame = None
-        self.display_frame = None
-        self.ret = False
-        
-        # Antrean Upload Real-time
+        # --- UPLOAD THREAD ---
         self.upload_queue = queue.Queue()
-        threading.Thread(target=self._continuous_upload_worker, daemon=True).start()
+        threading.Thread(target=continuous_upload_worker, args=(self.upload_queue,), daemon=True).start()
 
-        # Tampilkan layar loading awal
-        self.canvas.itemconfig(self.txt_main_display, 
-                               text="INISIALISASI SISTEM...\nMohon Tunggu", 
-                               font=("Arial", 60, "bold"), fill="yellow")
-                               
-        # Jalankan proses berat di background thread
-        threading.Thread(target=self.init_system_background, daemon=True).start()
+        QApplication.processEvents() # Force UI refresh
+        QTimer.singleShot(500, self.init_ai)
 
-    def camera_read_thread(self):
-        """Thread khusus untuk membaca kamera non-stop agar UI tidak lag"""
-        while self.camera_running:
-            if self.cap and self.cap.isOpened():
-                ret, frame = self.cap.read()
-                if ret:
-                    if self.mirror_mode:
-                        frame = cv2.flip(frame, 1)
-                    self.current_frame = frame.copy()
-                    
-                    # Pindahkan beban berat (resize & konversi warna) ke thread ini!
-                    frame_resized = cv2.resize(frame, (self.screen_width, self.screen_height))
-                    self.display_frame = cv2.cvtColor(frame_resized, cv2.COLOR_BGR2RGB)
-                    self.ret = ret
-            else:
-                time.sleep(0.01)
+    def apply_mirror_transform(self):
+        if self.mirror_mode:
+            # Balik video 100% via Hardware/GPU transform
+            transform = QTransform().scale(-1, 1).translate(-self.sw, 0)
+            self.video_item.setTransform(transform)
+        else:
+            self.video_item.setTransform(QTransform())
 
-    def init_system_background(self):
+    def init_ai(self):
+        self.overlay.txt_main_display.setText("MENYALAKAN MESIN AI...")
+        QApplication.processEvents()
+        self.ai_poll_timer = QTimer()
+        self.ai_poll_timer.timeout.connect(self.check_ai_ready)
+        self.ai_poll_timer.start(100)
+
+    def check_ai_ready(self):
         try:
-            # 1. Load Kamera
-            self.window.after(0, lambda: self.canvas.itemconfig(self.txt_main_display, text="MEMUAT KAMERA..."))
-            # Menggunakan CAP_MSMF (Media Foundation) yang merupakan API native Windows.
-            # Ini adalah API yang persis sama digunakan oleh aplikasi "Kamera Bawaan Windows".
-            # Sebelumnya pakai DSHOW yang gagal negosiasi MJPG dan jatuh ke YUY2 (mentok 4-5 FPS).
-            self.cap = cv2.VideoCapture(0, cv2.CAP_MSMF)
-            if not self.cap.isOpened():
-                self.window.after(0, lambda: self.canvas.itemconfig(self.txt_main_display, text="[ERROR]\nKAMERA TIDAK TERDETEKSI!", fill="red"))
-                return # Berhenti total karena kamera krusial
-                
-            # Urutan yang benar untuk MSMF
-            self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc('M', 'J', 'P', 'G'))
-            self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)
-            self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
-            self.cap.set(cv2.CAP_PROP_FPS, 30)
-            
-            # Start Camera Thread
-            self.camera_running = True
-            threading.Thread(target=self.camera_read_thread, daemon=True).start()
-            
-            # Tunggu frame pertama agar tidak crash
-            while not self.ret:
-                time.sleep(0.1)
-                
-            time.sleep(0.5) # Jeda visual tambahan
-            
-            # 2. Load Arduino
-            self.window.after(0, lambda: self.canvas.itemconfig(self.txt_main_display, text="MENDETEKSI ARDUINO..."))
-            self.serial_port = auto_detect_serial()
-            self.connect_arduino()
-            if self.arduino is None or not self.arduino.is_open:
-                # Munculin peringatan aja, tapi tetap lanjut
-                self.window.after(0, lambda: self.canvas.itemconfig(self.txt_status, text="⚠️ Arduino Tidak Konek!", fill="orange"))
-                time.sleep(2) # Beri waktu baca
-                
-            # 3. Load YOLO
-            self.window.after(0, lambda: self.canvas.itemconfig(self.txt_main_display, text="MEMUAT AI YOLO..."))
-            self.model = YOLO('yolov8n.pt')
-            
-            # SELESAI -> Masuk mode standby
-            self.window.after(0, self.finish_initialization)
-            
-        except Exception as e:
-            self.window.after(0, lambda: self.canvas.itemconfig(self.txt_main_display, text=f"[FATAL ERROR]\n{e}", fill="red"))
-            
-    def finish_initialization(self):
-        # Mulai listener remot
-        self.serial_thread = threading.Thread(target=self.serial_monitor, daemon=True)
-        self.serial_thread.start()
+            msg = self.yolo_result_queue.get_nowait()
+            if msg == "READY":
+                self.ai_poll_timer.stop()
+                self.init_camera()
+        except queue.Empty:
+            pass
+
+    def init_camera(self):
+        self.overlay.txt_main_display.setText("MEMUAT KAMERA...")
+        QApplication.processEvents()
         
-        # Mulai loop kamera
-        self.update_loop()
+        cameras = QMediaDevices.videoInputs()
+        if not cameras:
+            self.overlay.txt_main_display.setText("[ERROR]\nKAMERA TIDAK TERDETEKSI!")
+            self.overlay.txt_main_display.setStyleSheet("color: red; font-size: 60px; font-weight: bold;")
+        else:
+            self.camera = QCamera(cameras[0])
+            self.capture_session = QMediaCaptureSession()
+            self.capture_session.setCamera(self.camera)
+            # Pasang kamera ke QGraphicsVideoItem agar bisa di-mirror pakai Hardware GPU
+            self.capture_session.setVideoOutput(self.video_item)
+            
+            # Setup ImageCapture (PENTING: Kita hubungkan dengan event captured untuk memori)
+            self.image_capture = QImageCapture()
+            self.capture_session.setImageCapture(self.image_capture)
+            self.image_capture.imageCaptured.connect(self.on_image_captured)
+            
+            # QGraphicsVideoItem memiliki videoSink internal untuk kita ekstrak framenya ke YOLO
+            self.video_item.videoSink().videoFrameChanged.connect(self.process_video_frame)
 
-    def connect_arduino(self):
-        try:
-            self.arduino = serial.Serial(self.serial_port, BAUD_RATE, timeout=1)
-            time.sleep(2)
-        except Exception as e:
-            print(f"❌ Gagal konek Arduino di {self.serial_port}: {e}")
+            self.camera.start()
+            
+        # PENTING: Harus selalu jalan meskipun kamera error, agar remote arduino tetap connect
+        QTimer.singleShot(1000, self.init_arduino)
 
-    # --- LOGIKA START SESI ---
+    def init_arduino(self):
+        self.overlay.txt_main_display.setText("MENDETEKSI ARDUINO...")
+        QApplication.processEvents()
+        
+        port = self.auto_detect_serial()
+        self.arduino_thread = ArduinoThread(port, BAUD_RATE)
+        self.arduino_thread.sys_on_signal.connect(self.start_new_session)
+        self.arduino_thread.sys_off_signal.connect(self.end_session_logic)
+        self.arduino_thread.trigger_signal.connect(self.handle_trigger)
+        self.arduino_thread.start()
+        
+        # Bersihkan layar dan masuk mode STANDBY
+        self.overlay.txt_main_display.setText("READY\nSILAKAN AMBIL REMOTE")
+        self.overlay.txt_main_display.setStyleSheet("color: white; font-size: 60px; font-weight: bold;")
+        
+        self.main_timer = QTimer()
+        self.main_timer.timeout.connect(self.main_loop)
+        self.main_timer.start(100)
+
+    def auto_detect_serial(self):
+        ports = serial.tools.list_ports.comports()
+        for port in ports:
+            manufacturer = getattr(port, 'manufacturer', '') or ''
+            desc = (str(port.description) + " " + manufacturer).lower()
+            if any(keyword in desc for keyword in ['arduino', 'ch340', 'cp210', 'ftdi', 'usb serial']):
+                print(f"✅ Arduino terdeteksi di: {port.device}")
+                return port.device
+        print("⚠️ Arduino tidak terdeteksi, mencoba port default COM5")
+        return 'COM5'
+
+    # --- ARDUINO SLOTS ---
+    @pyqtSlot()
     def start_new_session(self):
         if self.sys_active: return
-        
         self.sys_active = True
         self.qr_session_active = False 
         self.session_id = str(uuid.uuid4())[:8].upper()
@@ -210,15 +370,14 @@ class SmartPhotobooth:
         if not os.path.exists(self.session_path):
             os.makedirs(self.session_path)
             
-        self.canvas.itemconfig(self.txt_main_display, text="", font=("Arial", 300, "bold"), fill="cyan")
-        self.canvas.itemconfig(self.txt_status, text=f"SESSION: {self.session_id}", fill="white")
-        
-        if self.qr_image_item:
-            self.canvas.delete(self.qr_image_item)
-            self.qr_image_item = None
-
+        self.graphics_view.show() # Tampilkan video
+        self.overlay.dim_overlay.hide() 
+        self.overlay.txt_main_display.setText("")
+        self.overlay.txt_status.setText(f"SESSION: {self.session_id}")
+        self.overlay.qr_label.hide()
         print(f"🟢 Sesi Dimulai: {self.session_id}")
 
+    @pyqtSlot()
     def end_session_logic(self):
         if not self.sys_active: return
         self.sys_active = False
@@ -231,11 +390,13 @@ class SmartPhotobooth:
         qr_url = f"{BASE_URL_QR}{self.session_id}"
         self.generate_qr_code(qr_url)
 
+    @pyqtSlot(str)
     def handle_trigger(self, code):
+        if not self.sys_active: return
+        
         current_time = time.time()
         if current_time - self.last_trigger_time < self.debounce_interval:
             return
-
         self.last_trigger_time = current_time
         
         if code == CODE_SNAP_INSTANT:
@@ -244,198 +405,146 @@ class SmartPhotobooth:
             if not self.timer_running:
                 self.timer_running = True
                 self.timer_start = time.time()
+                self.countdown_timer = QTimer()
+                self.countdown_timer.timeout.connect(self.update_countdown)
+                self.countdown_timer.start(100)
         elif code == CODE_TOGGLE_MIRROR:
             self.mirror_mode = not self.mirror_mode
+            self.apply_mirror_transform()
             status = "MIRROR: ON" if self.mirror_mode else "MIRROR: OFF"
-            self.canvas.itemconfig(self.txt_status, text=status, fill="lime")
+            self.overlay.txt_status.setText(status)
+
+    def update_countdown(self):
+        elapsed = time.time() - self.timer_start
+        remaining = 3 - int(elapsed)
+        if remaining > 0:
+            self.overlay.txt_main_display.setText(str(remaining))
+            self.overlay.txt_main_display.setStyleSheet("color: white; font-size: 300px; font-weight: bold;")
+        else:
+            self.overlay.txt_main_display.setText("")
+            self.countdown_timer.stop()
+            self.timer_running = False
+            self.take_photo()
 
     def take_photo(self):
-        self.is_flashing = True
+        import winsound
         winsound.Beep(800, 100)
-        if self.ret and self.current_frame is not None:
-            # Ambil frame dari buffer memori, bukan blokir cap.read()
-            frame = self.current_frame.copy()
-            # mirror_mode sudah diterapkan di camera_read_thread
-            self.photo_counter += 1
-            save_path = os.path.join(self.session_path, f"foto_{self.photo_counter}.jpg")
-            cv2.imwrite(save_path, frame)
+        
+        self.overlay.flash_overlay.show()
+        QTimer.singleShot(150, self.overlay.flash_overlay.hide)
+        
+        self.photo_counter += 1
+        
+        if hasattr(self, 'image_capture'):
+            # Tangkap memori gambar murni, jangan save pakai API qt biar gak nge-bug
+            self.image_capture.capture()
+            self.overlay.txt_status.setText(f"FOTO #{self.photo_counter} MENGAMBIL...")
+        else:
+            self.overlay.txt_status.setText("ERROR: KAMERA OFF!")
+
+    @pyqtSlot(int, QImage)
+    def on_image_captured(self, id, image):
+        """
+        Ini dipanggil OTOMATIS setelah kamera memotret ke memori.
+        Disini kita balik gambarnya (kalau mirror) baru di-save dan di-upload!
+        """
+        save_path = os.path.abspath(os.path.join(self.session_path, f"foto_{self.photo_counter}.jpg"))
+        
+        # Mirror gambar asli kalau mirror mode aktif
+        if self.mirror_mode:
+            image = image.mirrored(horizontal=True, vertical=False)
             
-            # Masukkan ke antrean upload secara real-time
-            self.upload_queue.put((self.session_id, save_path))
-            self.canvas.itemconfig(self.txt_status, text=f"FOTO #{self.photo_counter} SAVED & UPLOADING...", fill="white")
+        # Simpan manual pakai CPU agar aman ter-write ke disk
+        image.save(save_path, "JPEG", 100)
+        self.overlay.txt_status.setText(f"FOTO #{self.photo_counter} SAVED & UPLOADING...")
+        
+        # Langsung tembak ke worker antrean upload
+        self.upload_queue.put((self.session_id, save_path))
 
     def generate_qr_code(self, data):
         qr = qrcode.QRCode(box_size=10, border=4)
         qr.add_data(data)
         qr.make(fit=True)
         img_qr = qr.make_image(fill_color="black", back_color="white").resize((450, 450))
-        self.qr_img_tk = ImageTk.PhotoImage(img_qr)
+        
+        import io
+        byte_stream = io.BytesIO()
+        img_qr.save(byte_stream, format="PNG")
+        qpixmap = QPixmap()
+        qpixmap.loadFromData(byte_stream.getvalue())
+        self.overlay.qr_label.setPixmap(qpixmap)
+        self.overlay.qr_label.show()
 
-    def _continuous_upload_worker(self):
-        """Worker background yang selalu siaga meng-upload foto satu per satu dari antrean."""
-        headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
-        }
-        MAX_RETRIES = 3
-        while True:
-            try:
-                session_id, fpath = self.upload_queue.get()
-                fname = os.path.basename(fpath)
-                uploaded = False
+    # --- SINKRONISASI FRAME UNTUK YOLO ---
+    @pyqtSlot("QVideoFrame")
+    def process_video_frame(self, frame):
+        if self.qr_session_active and self.yolo_frame_queue.empty():
+            self.yolo_frame_counter += 1
+            if self.yolo_frame_counter >= self.yolo_skip_interval:
+                self.yolo_frame_counter = 0
                 
-                for attempt in range(1, MAX_RETRIES + 1):
+                if frame.isValid():
+                    image = frame.toImage()
+                    image = image.scaled(640, 480, Qt.AspectRatioMode.IgnoreAspectRatio)
+                    image = image.convertToFormat(QImage.Format.Format_RGB32)
+                    
+                    ptr = image.bits()
+                    ptr.setsize(image.sizeInBytes())
+                    
+                    arr = np.array(ptr).reshape((image.height(), image.width(), 4))
+                    arr_rgb = arr[..., 0:3].copy()
+                    
                     try:
-                        with open(fpath, 'rb') as f:
-                            payload = {'session_id': session_id}
-                            files_data = {'photo': f}
-                            
-                            resp = requests.post(
-                                UPLOAD_URL, 
-                                data=payload, 
-                                files=files_data, 
-                                timeout=20, 
-                                verify=False, 
-                                headers=headers
-                            )
-                            if resp.status_code == 200:
-                                print(f"[UPLOAD OK] {fname}")
-                                uploaded = True
-                                break
-                            else:
-                                print(f"[UPLOAD RETRY] {fname} - HTTP {resp.status_code}")
-                    except Exception as e:
-                        print(f"[UPLOAD RETRY] {fname} - {e}")
-                    
-                    if attempt < MAX_RETRIES:
-                        time.sleep(2 ** attempt)
-                        
-                if not uploaded:
-                    print(f"[UPLOAD GAGAL] {fname} setelah {MAX_RETRIES}x percobaan")
-                    
-                self.upload_queue.task_done()
-            except Exception as e:
-                print(f"[ERROR UPLOAD WORKER] {e}")
-                time.sleep(1)
+                        self.yolo_frame_queue.put_nowait(arr_rgb)
+                    except queue.Full:
+                        pass
 
-    def update_loop(self):
-        if self.ret and self.display_frame is not None and self.current_frame is not None:
-            frame_rgb = self.display_frame.copy()
-            raw_frame = self.current_frame.copy()
+    def main_loop(self):
+        if not self.sys_active and self.qr_session_active:
+            self.overlay.dim_overlay.show()
             
-            if self.sys_active:
-                if self.timer_running:
-                    elapsed = time.time() - self.timer_start
-                    remaining = 3 - int(elapsed)
-                    if remaining > 0:
-                        self.canvas.itemconfig(self.txt_main_display, text=str(remaining))
-                    else:
-                        self.canvas.itemconfig(self.txt_main_display, text="")
-                        self.timer_running = False
-                        self.take_photo()
-                
-                if self.is_flashing:
-                    frame_rgb[:, :] = [255, 255, 255]
-                    self.is_flashing = False
-
-                self.img_tk = ImageTk.PhotoImage(image=Image.fromarray(frame_rgb))
-                self.canvas.itemconfig(self.image_item, image=self.img_tk)
-                self.canvas.tag_raise(self.txt_status)
-                self.canvas.tag_raise(self.txt_main_display)
-
-            else:
-                # MODE STANDBY / QR
-                if self.qr_session_active:
-                    # OPTIMASI: YOLO BACKGROUND THREAD (NON-BLOCKING)
-                    self.yolo_frame_counter += 1
-                    if self.yolo_frame_counter >= self.yolo_skip_interval and not self.yolo_is_running:
-                        self.yolo_frame_counter = 0
-                        
-                        def run_yolo(frame_to_process):
-                            self.yolo_is_running = True
-                            try:
-                                small_frame = cv2.resize(frame_to_process, (320, 240))
-                                results = self.model(small_frame, classes=0, verbose=False, conf=0.5)
-                                self.last_person_detected = any(len(r.boxes) > 0 for r in results)
-                            except: pass
-                            finally:
-                                self.yolo_is_running = False
-
-                        threading.Thread(target=run_yolo, args=(raw_frame,), daemon=True).start()
-                    
-                    # Logika QR Baru
-                    if self.last_person_detected:
-                        self.person_seen = True
-                        self.last_seen_time = time.time()
-                    
-                    # Selalu tampilkan QR Code selama sesi aktif
-                    frame_rgb = cv2.addWeighted(frame_rgb, 0.3, frame_rgb, 0, 0)
-                    self.img_tk = ImageTk.PhotoImage(image=Image.fromarray(frame_rgb))
-                    self.canvas.itemconfig(self.image_item, image=self.img_tk)
-
-                    if self.qr_img_tk:
-                        if self.qr_image_item is None:
-                            self.qr_image_item = self.canvas.create_image(self.screen_width//2, self.screen_height//2, image=self.qr_img_tk)
-                        else:
-                            self.canvas.itemconfig(self.qr_image_item, image=self.qr_img_tk)
-                            self.canvas.tag_raise(self.qr_image_item)
-                    
-                    # Logika teks dan penutupan QR
-                    if self.person_seen:
-                        if time.time() - self.last_seen_time > 1.0:
-                            # Orang sudah pergi lebih dari 1 detik
-                            self.qr_session_active = False
-                            if self.qr_image_item:
-                                self.canvas.delete(self.qr_image_item)
-                                self.qr_image_item = None
-                        else:
-                            self.canvas.itemconfig(self.txt_status, text="QR ON", fill="lime")
-                    else:
-                        elapsed_qr = time.time() - self.qr_start_time
-                        if elapsed_qr < 5.0:
-                            countdown_val = 5 - int(elapsed_qr)
-                            self.canvas.itemconfig(self.txt_status, text=f"TUTUP DALAM {countdown_val} DETIK", fill="yellow")
-                        else:
-                            # 5 detik lewat dan tidak ada orang terdeteksi
-                            self.qr_session_active = False
-                            if self.qr_image_item:
-                                self.canvas.delete(self.qr_image_item)
-                                self.qr_image_item = None
-
-                if not self.qr_session_active:
-                    # STANDBY HITAM
-                    self.canvas.itemconfig(self.image_item, image='') 
-                    self.canvas.itemconfig(self.txt_status, text="")
-                    self.canvas.itemconfig(self.txt_main_display, 
-                                           text="READY\nSILAKAN AMBIL REMOTE", 
-                                           font=("Arial", 60, "bold"), fill="white")
-                    self.canvas.tag_raise(self.txt_main_display)
-
-        # Ubah ke 1ms agar update UI langsung jalan seketika setelah frame hardware siap
-        self.window.after(1, self.update_loop)
-
-    def serial_monitor(self):
-        while True:
             try:
-                if self.arduino and self.arduino.is_open and self.arduino.in_waiting > 0:
-                    line = self.arduino.readline().decode('utf-8', errors='ignore').strip()
-                    if line == "SYS:ON":
-                        self.window.after(0, self.start_new_session)
-                    elif line == "SYS:OFF":
-                        self.window.after(0, self.end_session_logic)
-                    elif line.startswith("TRIG:SHOOT"):
-                        code = line.split("|")[1]
-                        if self.sys_active: self.window.after(0, lambda c=code: self.handle_trigger(c))
-            except serial.SerialException as e:
-                # OPTIMASI: Auto-Reconnect Serial jika kabel goyang (Penting)
-                print(f"[SERIAL] Koneksi terputus: {e}. Reconnect dalam 5 detik...")
-                self.arduino = None
-                time.sleep(5)
-                self.connect_arduino()
-            except Exception as e:
+                while not self.yolo_result_queue.empty():
+                    res = self.yolo_result_queue.get_nowait()
+                    if isinstance(res, bool):
+                        self.last_person_detected = res
+            except queue.Empty:
                 pass
-            time.sleep(0.05)
+                
+            if self.last_person_detected:
+                self.person_seen = True
+                self.last_seen_time = time.time()
+                
+            if self.person_seen:
+                if time.time() - self.last_seen_time > 1.0:
+                    self.qr_session_active = False
+                    self.overlay.qr_label.hide()
+                else:
+                    self.overlay.txt_status.setText("QR ON")
+                    self.overlay.txt_status.setStyleSheet("color: lime; font-size: 35px; font-weight: bold; padding: 20px;")
+            else:
+                elapsed_qr = time.time() - self.qr_start_time
+                if elapsed_qr < 5.0:
+                    countdown_val = 5 - int(elapsed_qr)
+                    self.overlay.txt_status.setText(f"TUTUP DALAM {countdown_val} DETIK")
+                    self.overlay.txt_status.setStyleSheet("color: yellow; font-size: 35px; font-weight: bold; padding: 20px;")
+                else:
+                    self.qr_session_active = False
+                    self.overlay.qr_label.hide()
+
+        if not self.sys_active and not self.qr_session_active:
+            self.graphics_view.hide()
+            self.overlay.dim_overlay.hide()
+            self.overlay.txt_status.setText("")
+            self.overlay.txt_main_display.setText("READY\nSILAKAN AMBIL REMOTE")
+            self.overlay.txt_main_display.setStyleSheet("color: white; font-size: 60px; font-weight: bold;")
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            self.close()
 
 if __name__ == "__main__":
-    root = tk.Tk()
-    app = SmartPhotobooth(root)
-    root.mainloop()
+    mp.freeze_support()
+    app = QApplication(sys.argv)
+    window = NativePhotoboothApp()
+    sys.exit(app.exec())
