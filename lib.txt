@@ -1,0 +1,5 @@
+pip install opencv-python pillow
+pip install ultralytics opencv-python
+pip install pyserial
+pip install opencv-python pillow pyserial requests ultralytics qrcode
+
