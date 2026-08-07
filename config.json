@@ -1,0 +1,6 @@
+{
+    "upload_url": "https://booth.404zone.web.id/upload.php",
+    "base_url_qr": "https://booth.404zone.web.id/gallery.php?id=",
+    "max_photos": 2,
+    "qr_timeout": 5
+}

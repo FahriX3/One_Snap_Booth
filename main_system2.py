@@ -5,39 +5,62 @@ import time
 import queue
 import requests
 import qrcode
+import io
 import urllib3
 import multiprocessing as mp
 import threading
 import serial
 import serial.tools.list_ports
 import numpy as np
+import json
+import torch
+from ultralytics import YOLO
+
+# MENCEKIK PYTORCH AGAR TIDAK MAKAN 100% CPU
+torch.set_num_threads(2)
 
 # --- PyQt6 Imports ---
 from PyQt6.QtWidgets import QApplication, QMainWindow, QVBoxLayout, QWidget, QLabel, QGraphicsView, QGraphicsScene
 from PyQt6.QtMultimedia import QCamera, QMediaCaptureSession, QMediaDevices, QImageCapture, QVideoSink
-from PyQt6.QtMultimediaWidgets import QGraphicsVideoItem
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QThread, pyqtSlot, QSizeF
+from PyQt6.QtWidgets import QGraphicsPixmapItem
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QThread, pyqtSlot, QSizeF, QFileSystemWatcher
+from PyQt6.QtNetwork import QUdpSocket, QHostAddress
 from PyQt6.QtGui import QImage, QPixmap, QTransform
 
 # --- KONFIGURASI GLOBAL ---
-BAUD_RATE = 9600
-UPLOAD_URL = "https://booth.404zone.web.id/upload.php"
-BASE_URL_QR = "https://booth.404zone.web.id/gallery.php?id="
+CONFIG_FILE = "config.json"
+GLOBAL_CONFIG = {
+    "upload_url": "https://booth.404zone.web.id/upload.php",
+    "base_url_qr": "https://booth.404zone.web.id/gallery.php?id=",
+    "max_photos": 4,
+    "qr_timeout": 5
+}
+
+def load_global_config():
+    try:
+        if os.path.exists(CONFIG_FILE):
+            with open(CONFIG_FILE, 'r') as f:
+                data = json.load(f)
+                GLOBAL_CONFIG.update(data)
+                print(f"[CONFIG] Updated dari {CONFIG_FILE}")
+    except Exception as e:
+        print(f"[CONFIG ERROR] {e}")
+
+load_global_config()
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 CODE_SNAP_INSTANT = "14830184"
 CODE_SNAP_TIMER   = "14830180"
 CODE_TOGGLE_MIRROR= "14830178"
+BAUD_RATE = 9600
 
 # =========================================================================
 # AI WORKER (MULTIPROCESSING)
 # =========================================================================
 def yolo_worker_process(frame_queue, result_queue):
-    import torch
-    from ultralytics import YOLO
-    import numpy as np
     import queue as q_module
+
     
     print("[AI Worker] Memulai inisialisasi YOLO...")
     model = YOLO('yolov8n.pt')
@@ -47,7 +70,7 @@ def yolo_worker_process(frame_queue, result_queue):
         model.to('cuda')
         print("[AI Worker] ✅ GPU CUDA Terdeteksi! YOLO berjalan di VGA.")
     else:
-        print("[AI Worker] ⚠️ GPU tidak terdeteksi, YOLO berjalan di CPU.")
+        print("[AI Worker] ⚠️ GPU tidak terdeteksi, YOLO berjalan di CPU (Dibatasi 2 Thread).")
         
     try:
         print("[AI Worker] Melakukan Warmup Model (640x480)...")
@@ -145,7 +168,10 @@ def continuous_upload_worker(upload_queue):
                     with open(fpath, 'rb') as f:
                         payload = {'session_id': session_id}
                         files_data = {'photo': f}
-                        resp = requests.post(UPLOAD_URL, data=payload, files=files_data, timeout=20, verify=False, headers=headers)
+                        
+                        target_url = GLOBAL_CONFIG.get("upload_url")
+                        
+                        resp = requests.post(target_url, data=payload, files=files_data, timeout=20, verify=False, headers=headers)
                         if resp.status_code == 200:
                             print(f"[UPLOAD OK] {fname}")
                             uploaded = True
@@ -176,6 +202,22 @@ class OverlayWindow(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         
+        width = self.parent().screen().size().width()
+        height = self.parent().screen().size().height()
+
+        # [Full Screen] QR Dark Background
+        self.qr_bg = QLabel(self)
+        self.qr_bg.setGeometry(0, 0, width, height)
+        self.qr_bg.setStyleSheet("background-color: rgba(0, 0, 0, 180);")
+        self.qr_bg.hide()
+        
+        # [Center] Session Full Text
+        self.txt_session_full = QLabel("Batas Foto Maksimal Tercapai!\nSilakan Akhiri Sesi", self)
+        self.txt_session_full.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.txt_session_full.setGeometry(0, 0, width, height)
+        self.txt_session_full.setStyleSheet("color: white; font-size: 70px; font-weight: bold;")
+        self.txt_session_full.hide()
+        
         self.dim_overlay = QWidget(self)
         self.dim_overlay.setStyleSheet("background-color: rgba(0, 0, 0, 180);") 
         self.dim_overlay.hide()
@@ -202,7 +244,7 @@ class OverlayWindow(QWidget):
 class NativePhotoboothApp(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("AI Smart Photobooth Pro V4.2 (PyQt6 Mirror Fix)")
+        self.setWindowTitle("AI Smart Photobooth Pro V4.3 (Web Admin & UDP)")
         self.showFullScreen()
         
         self.sw = self.screen().size().width()
@@ -212,23 +254,20 @@ class NativePhotoboothApp(QMainWindow):
         self.central_widget.setStyleSheet("background-color: black;")
         self.setCentralWidget(self.central_widget)
         
-        # --- UI LAYOUT UTAMA (QGraphicsView untuk Hardware Mirroring) ---
         self.graphics_view = QGraphicsView(self.central_widget)
         self.graphics_view.setGeometry(0, 0, self.sw, self.sh)
         self.graphics_view.setStyleSheet("background: black; border: none;")
         self.graphics_view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.graphics_view.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.graphics_view.hide() # Hide saat booting
+        self.graphics_view.hide()
         
         self.scene = QGraphicsScene()
         self.scene.setSceneRect(0, 0, self.sw, self.sh)
         self.graphics_view.setScene(self.scene)
         
-        self.video_item = QGraphicsVideoItem()
-        self.video_item.setSize(QSizeF(self.sw, self.sh))
+        self.video_item = QGraphicsPixmapItem()
         self.scene.addItem(self.video_item)
         
-        # --- OVERLAY WINDOW ---
         self.overlay = OverlayWindow(self)
         self.overlay.setGeometry(0, 0, self.sw, self.sh)
         self.overlay.dim_overlay.setGeometry(0, 0, self.sw, self.sh)
@@ -238,9 +277,7 @@ class NativePhotoboothApp(QMainWindow):
         self.overlay.flash_overlay.setGeometry(0, 0, self.sw, self.sh)
         self.overlay.show()
 
-        # --- STATE VARIABLES ---
         self.mirror_mode = True
-        self.apply_mirror_transform() 
         
         self.sys_active = False       
         self.session_id = None
@@ -262,26 +299,47 @@ class NativePhotoboothApp(QMainWindow):
         self.yolo_skip_interval = 5      
         self.last_person_detected = False
         
-        # --- MULTIPROCESSING ---
         self.yolo_frame_queue = mp.Queue(maxsize=1)
         self.yolo_result_queue = mp.Queue(maxsize=1)
         self.yolo_process = mp.Process(target=yolo_worker_process, args=(self.yolo_frame_queue, self.yolo_result_queue), daemon=True)
         self.yolo_process.start()
 
-        # --- UPLOAD THREAD ---
         self.upload_queue = queue.Queue()
         threading.Thread(target=continuous_upload_worker, args=(self.upload_queue,), daemon=True).start()
 
-        QApplication.processEvents() # Force UI refresh
+        # --- FITUR BARU: AUTO-RELOAD CONFIG DARI FILE ---
+        self.config_watcher = QFileSystemWatcher([CONFIG_FILE])
+        self.config_watcher.fileChanged.connect(self.reload_config_slot)
+        
+        # --- FITUR BARU: UDP REMOTE LISTENER UNTUK WEB ADMIN ---
+        self.udp_server = QUdpSocket(self)
+        self.udp_server.bind(QHostAddress.SpecialAddress.LocalHost, 9999)
+        self.udp_server.readyRead.connect(self.process_udp_datagrams)
+
+        QApplication.processEvents() 
         QTimer.singleShot(500, self.init_ai)
 
-    def apply_mirror_transform(self):
-        if self.mirror_mode:
-            # Balik video 100% via Hardware/GPU transform
-            transform = QTransform().scale(-1, 1).translate(-self.sw, 0)
-            self.video_item.setTransform(transform)
-        else:
-            self.video_item.setTransform(QTransform())
+    @pyqtSlot(str)
+    def reload_config_slot(self, path):
+        print("Mendeteksi perubahan file config...")
+        # Kasih delay dikit biar nggak berebut file sama Flask
+        QTimer.singleShot(100, load_global_config)
+
+    @pyqtSlot()
+    def process_udp_datagrams(self):
+        while self.udp_server.hasPendingDatagrams():
+            datagram, host, port = self.udp_server.readDatagram(self.udp_server.pendingDatagramSize())
+            cmd = datagram.decode('utf-8').strip()
+            print(f"📡 [REMOTE UDP] Perintah dari Web Admin: {cmd}")
+            
+            if cmd == "SYS:ON":
+                self.start_new_session()
+            elif cmd == "SYS:OFF":
+                self.end_session_logic()
+            elif cmd.startswith("TRIG:SHOOT"):
+                parts = cmd.split("|")
+                code = parts[1] if len(parts) > 1 else CODE_SNAP_TIMER
+                self.handle_trigger(code)
 
     def init_ai(self):
         self.overlay.txt_main_display.setText("MENYALAKAN MESIN AI...")
@@ -311,20 +369,17 @@ class NativePhotoboothApp(QMainWindow):
             self.camera = QCamera(cameras[0])
             self.capture_session = QMediaCaptureSession()
             self.capture_session.setCamera(self.camera)
-            # Pasang kamera ke QGraphicsVideoItem agar bisa di-mirror pakai Hardware GPU
-            self.capture_session.setVideoOutput(self.video_item)
             
-            # Setup ImageCapture (PENTING: Kita hubungkan dengan event captured untuk memori)
+            self.video_sink = QVideoSink()
+            self.capture_session.setVideoOutput(self.video_sink)
+            self.video_sink.videoFrameChanged.connect(self.process_video_frame)
+            
             self.image_capture = QImageCapture()
             self.capture_session.setImageCapture(self.image_capture)
             self.image_capture.imageCaptured.connect(self.on_image_captured)
             
-            # QGraphicsVideoItem memiliki videoSink internal untuk kita ekstrak framenya ke YOLO
-            self.video_item.videoSink().videoFrameChanged.connect(self.process_video_frame)
-
             self.camera.start()
             
-        # PENTING: Harus selalu jalan meskipun kamera error, agar remote arduino tetap connect
         QTimer.singleShot(1000, self.init_arduino)
 
     def init_arduino(self):
@@ -338,7 +393,6 @@ class NativePhotoboothApp(QMainWindow):
         self.arduino_thread.trigger_signal.connect(self.handle_trigger)
         self.arduino_thread.start()
         
-        # Bersihkan layar dan masuk mode STANDBY
         self.overlay.txt_main_display.setText("READY\nSILAKAN AMBIL REMOTE")
         self.overlay.txt_main_display.setStyleSheet("color: white; font-size: 60px; font-weight: bold;")
         
@@ -357,7 +411,6 @@ class NativePhotoboothApp(QMainWindow):
         print("⚠️ Arduino tidak terdeteksi, mencoba port default COM5")
         return 'COM5'
 
-    # --- ARDUINO SLOTS ---
     @pyqtSlot()
     def start_new_session(self):
         if self.sys_active: return
@@ -370,11 +423,13 @@ class NativePhotoboothApp(QMainWindow):
         if not os.path.exists(self.session_path):
             os.makedirs(self.session_path)
             
-        self.graphics_view.show() # Tampilkan video
+        self.graphics_view.show() 
         self.overlay.dim_overlay.hide() 
         self.overlay.txt_main_display.setText("")
         self.overlay.txt_status.setText(f"SESSION: {self.session_id}")
         self.overlay.qr_label.hide()
+        self.overlay.qr_bg.hide()
+        self.overlay.txt_session_full.hide()
         print(f"🟢 Sesi Dimulai: {self.session_id}")
 
     @pyqtSlot()
@@ -387,7 +442,10 @@ class NativePhotoboothApp(QMainWindow):
         self.person_seen = False
         self.last_seen_time = 0
         
-        qr_url = f"{BASE_URL_QR}{self.session_id}"
+        self.overlay.txt_session_full.hide()
+        self.overlay.qr_bg.show()
+        
+        qr_url = f"{GLOBAL_CONFIG.get('base_url_qr')}{self.session_id}"
         self.generate_qr_code(qr_url)
 
     @pyqtSlot(str)
@@ -399,6 +457,12 @@ class NativePhotoboothApp(QMainWindow):
             return
         self.last_trigger_time = current_time
         
+        if self.photo_counter >= GLOBAL_CONFIG["max_photos"]:
+            self.overlay.qr_bg.show()
+            self.overlay.txt_session_full.show()
+            self.overlay.txt_status.setText("SESI PENUH!")
+            return
+            
         if code == CODE_SNAP_INSTANT:
             self.take_photo()
         elif code == CODE_SNAP_TIMER:
@@ -410,7 +474,6 @@ class NativePhotoboothApp(QMainWindow):
                 self.countdown_timer.start(100)
         elif code == CODE_TOGGLE_MIRROR:
             self.mirror_mode = not self.mirror_mode
-            self.apply_mirror_transform()
             status = "MIRROR: ON" if self.mirror_mode else "MIRROR: OFF"
             self.overlay.txt_status.setText(status)
 
@@ -420,8 +483,10 @@ class NativePhotoboothApp(QMainWindow):
         if remaining > 0:
             self.overlay.txt_main_display.setText(str(remaining))
             self.overlay.txt_main_display.setStyleSheet("color: white; font-size: 300px; font-weight: bold;")
+            self.overlay.txt_main_display.show()
         else:
             self.overlay.txt_main_display.setText("")
+            self.overlay.txt_main_display.hide()
             self.countdown_timer.stop()
             self.timer_running = False
             self.take_photo()
@@ -436,29 +501,26 @@ class NativePhotoboothApp(QMainWindow):
         self.photo_counter += 1
         
         if hasattr(self, 'image_capture'):
-            # Tangkap memori gambar murni, jangan save pakai API qt biar gak nge-bug
             self.image_capture.capture()
             self.overlay.txt_status.setText(f"FOTO #{self.photo_counter} MENGAMBIL...")
         else:
             self.overlay.txt_status.setText("ERROR: KAMERA OFF!")
+            
+        if self.photo_counter >= GLOBAL_CONFIG.get("max_photos", 4):
+            self.overlay.txt_main_display.hide()
+            self.overlay.qr_bg.show()
+            self.overlay.txt_session_full.show()
+            self.overlay.txt_status.setText("SESI PENUH!")
 
     @pyqtSlot(int, QImage)
     def on_image_captured(self, id, image):
-        """
-        Ini dipanggil OTOMATIS setelah kamera memotret ke memori.
-        Disini kita balik gambarnya (kalau mirror) baru di-save dan di-upload!
-        """
         save_path = os.path.abspath(os.path.join(self.session_path, f"foto_{self.photo_counter}.jpg"))
         
-        # Mirror gambar asli kalau mirror mode aktif
         if self.mirror_mode:
             image = image.mirrored(horizontal=True, vertical=False)
             
-        # Simpan manual pakai CPU agar aman ter-write ke disk
         image.save(save_path, "JPEG", 100)
         self.overlay.txt_status.setText(f"FOTO #{self.photo_counter} SAVED & UPLOADING...")
-        
-        # Langsung tembak ke worker antrean upload
         self.upload_queue.put((self.session_id, save_path))
 
     def generate_qr_code(self, data):
@@ -475,29 +537,40 @@ class NativePhotoboothApp(QMainWindow):
         self.overlay.qr_label.setPixmap(qpixmap)
         self.overlay.qr_label.show()
 
-    # --- SINKRONISASI FRAME UNTUK YOLO ---
     @pyqtSlot("QVideoFrame")
     def process_video_frame(self, frame):
+        if not frame.isValid():
+            return
+            
+        image = frame.toImage()
+        
+        # Mirror image for display if active
+        if self.mirror_mode:
+            display_image = image.mirrored(horizontal=True, vertical=False)
+        else:
+            display_image = image
+            
+        self.video_item.setPixmap(QPixmap.fromImage(display_image).scaled(self.sw, self.sh, Qt.AspectRatioMode.IgnoreAspectRatio))
+        
         if self.qr_session_active and self.yolo_frame_queue.empty():
             self.yolo_frame_counter += 1
             if self.yolo_frame_counter >= self.yolo_skip_interval:
                 self.yolo_frame_counter = 0
                 
-                if frame.isValid():
-                    image = frame.toImage()
-                    image = image.scaled(640, 480, Qt.AspectRatioMode.IgnoreAspectRatio)
-                    image = image.convertToFormat(QImage.Format.Format_RGB32)
-                    
-                    ptr = image.bits()
-                    ptr.setsize(image.sizeInBytes())
-                    
-                    arr = np.array(ptr).reshape((image.height(), image.width(), 4))
-                    arr_rgb = arr[..., 0:3].copy()
-                    
-                    try:
-                        self.yolo_frame_queue.put_nowait(arr_rgb)
-                    except queue.Full:
-                        pass
+                # Gunakan gambar asli (belum di-mirror) untuk diproses AI
+                yolo_image = image.scaled(640, 480, Qt.AspectRatioMode.IgnoreAspectRatio)
+                yolo_image = yolo_image.convertToFormat(QImage.Format.Format_RGB32)
+                
+                ptr = yolo_image.bits()
+                ptr.setsize(yolo_image.sizeInBytes())
+                
+                arr = np.array(ptr).reshape((yolo_image.height(), yolo_image.width(), 4))
+                arr_rgb = arr[..., 0:3].copy()
+                
+                try:
+                    self.yolo_frame_queue.put_nowait(arr_rgb)
+                except queue.Full:
+                    pass
 
     def main_loop(self):
         if not self.sys_active and self.qr_session_active:
@@ -518,26 +591,46 @@ class NativePhotoboothApp(QMainWindow):
             if self.person_seen:
                 if time.time() - self.last_seen_time > 1.0:
                     self.qr_session_active = False
+                    self.photo_counter = 0  # Reset for standby
                     self.overlay.qr_label.hide()
+                    self.overlay.qr_bg.hide()
+                    self.overlay.txt_session_full.hide()
                 else:
                     self.overlay.txt_status.setText("QR ON")
                     self.overlay.txt_status.setStyleSheet("color: lime; font-size: 35px; font-weight: bold; padding: 20px;")
             else:
                 elapsed_qr = time.time() - self.qr_start_time
-                if elapsed_qr < 5.0:
-                    countdown_val = 5 - int(elapsed_qr)
+                timeout_limit = GLOBAL_CONFIG.get("qr_timeout", 5)
+                
+                if elapsed_qr < timeout_limit:
+                    countdown_val = timeout_limit - int(elapsed_qr)
                     self.overlay.txt_status.setText(f"TUTUP DALAM {countdown_val} DETIK")
                     self.overlay.txt_status.setStyleSheet("color: yellow; font-size: 35px; font-weight: bold; padding: 20px;")
                 else:
                     self.qr_session_active = False
+                    self.photo_counter = 0  # Reset for standby
                     self.overlay.qr_label.hide()
+                    self.overlay.qr_bg.hide()
+                    self.overlay.txt_session_full.hide()
 
+        # Mode IDLE (Standby, nunggu sesi dimulai)
         if not self.sys_active and not self.qr_session_active:
             self.graphics_view.hide()
             self.overlay.dim_overlay.hide()
             self.overlay.txt_status.setText("")
-            self.overlay.txt_main_display.setText("READY\nSILAKAN AMBIL REMOTE")
-            self.overlay.txt_main_display.setStyleSheet("color: white; font-size: 60px; font-weight: bold;")
+            
+            # Jika sudah mencapai batas foto (sesi belum ditutup), jangan tampilkan "READY"
+            if self.photo_counter >= GLOBAL_CONFIG.get("max_photos", 4):
+                self.overlay.txt_main_display.hide()
+            else:
+                self.overlay.txt_main_display.setText("READY\nSILAKAN AMBIL REMOTE")
+                self.overlay.txt_main_display.setStyleSheet("color: white; font-size: 60px; font-weight: bold;")
+                self.overlay.txt_main_display.show()
+                
+        # Saat sistem aktif, sembunyikan tulisan READY
+        if self.sys_active:
+            if self.photo_counter >= GLOBAL_CONFIG.get("max_photos", 4):
+                self.overlay.txt_main_display.hide()
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Escape:
