@@ -30,8 +30,8 @@ from PyQt6.QtGui import QImage, QPixmap, QTransform
 # --- KONFIGURASI GLOBAL ---
 CONFIG_FILE = "config.json"
 GLOBAL_CONFIG = {
-    "upload_url": "https://booth.404zone.web.id/upload.php",
-    "base_url_qr": "https://booth.404zone.web.id/gallery.php?id=",
+    "upload_url": "https://photobooth.synchrolabs.site/upload.php",
+    "base_url_qr": "https://photobooth.synchrolabs.site/gallery.php?id=",
     "max_photos": 4,
     "qr_timeout": 5
 }
